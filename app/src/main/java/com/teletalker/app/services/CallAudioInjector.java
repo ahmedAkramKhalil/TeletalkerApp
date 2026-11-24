@@ -25,7 +25,8 @@ public class CallAudioInjector {
 
     private static final String TAG = "CallAudioInjector";
 
-    private static final String SCRIPTS_DIR = "/data/adb/modules/com.teletalker.app/scripts";
+    private static final String MODULE_DIR = "/data/adb/modules/com.teletalker.app";
+    private static final String SCRIPTS_DIR = MODULE_DIR + "/scripts";
     private static final String INJECT_SCRIPT = SCRIPTS_DIR + "/inject_stream.sh";
     private static final String STREAM_PIPE = "/data/local/tmp/call_injector/audio_stream.pipe";
 
@@ -88,7 +89,7 @@ public class CallAudioInjector {
                 }
 
                 // Deploy script if missing, then try script-based injection
-                deployScriptIfNeeded();
+                deployModuleIfNeeded();
                 setupRootAudioRouting();
 
                 boolean scriptStarted = tryStartScriptStreaming(callback);
@@ -270,24 +271,72 @@ public class CallAudioInjector {
         }
     }
 
-    private void deployScriptIfNeeded() {
+    private void deployModuleIfNeeded() {
         try {
-            File scriptFile = new File(INJECT_SCRIPT);
-            if (scriptFile.exists()) {
+            // Check if module is already deployed and up to date
+            Process check = Runtime.getRuntime().exec(new String[]{"su", "-c",
+                    "test -f " + MODULE_DIR + "/module.prop && test -f " + INJECT_SCRIPT + " && echo OK"});
+            BufferedReader br = new BufferedReader(new InputStreamReader(check.getInputStream()));
+            String result = br.readLine();
+            check.waitFor(3, TimeUnit.SECONDS);
+            if ("OK".equals(result)) {
+                Log.d(instanceTag, "Magisk module already deployed");
                 return;
             }
 
-            Log.d(instanceTag, "Deploying inject_stream.sh to device");
+            Log.d(instanceTag, "Deploying full Magisk module to device");
 
-            // Create module directory structure
-            String[] mkdirCmd = {"su", "-c", "mkdir -p " + SCRIPTS_DIR + " && chmod 755 " + SCRIPTS_DIR};
+            // Create full module directory structure
+            String[] mkdirCmd = {"su", "-c",
+                    "mkdir -p " + MODULE_DIR + " && " +
+                    "mkdir -p " + SCRIPTS_DIR + " && " +
+                    "chmod 755 " + MODULE_DIR + " && " +
+                    "chmod 755 " + SCRIPTS_DIR};
             Process p = Runtime.getRuntime().exec(mkdirCmd);
             p.waitFor(5, TimeUnit.SECONDS);
 
-            // Copy script from assets to a temp location, then move with root
-            File tempScript = new File(context.getCacheDir(), "inject_stream.sh");
-            try (InputStream is = context.getAssets().open("scripts/inject_stream.sh");
-                 FileOutputStream fos = new FileOutputStream(tempScript)) {
+            // Deploy all module files from assets
+            String[][] moduleFiles = {
+                    {"magisk_module/module.prop", MODULE_DIR + "/module.prop"},
+                    {"magisk_module/service.sh", MODULE_DIR + "/service.sh"},
+                    {"magisk_module/scripts/inject_stream.sh", INJECT_SCRIPT},
+            };
+
+            for (String[] filePair : moduleFiles) {
+                deployAssetFile(filePair[0], filePair[1]);
+            }
+
+            // Make scripts executable
+            String[] chmodCmd = {"su", "-c",
+                    "chmod 755 " + MODULE_DIR + "/service.sh && " +
+                    "chmod 755 " + INJECT_SCRIPT};
+            p = Runtime.getRuntime().exec(chmodCmd);
+            p.waitFor(3, TimeUnit.SECONDS);
+
+            // Verify deployment
+            Process verify = Runtime.getRuntime().exec(new String[]{"su", "-c",
+                    "test -f " + MODULE_DIR + "/module.prop && " +
+                    "test -f " + MODULE_DIR + "/service.sh && " +
+                    "test -f " + INJECT_SCRIPT + " && echo OK"});
+            BufferedReader vr = new BufferedReader(new InputStreamReader(verify.getInputStream()));
+            String verifyResult = vr.readLine();
+            verify.waitFor(3, TimeUnit.SECONDS);
+
+            if ("OK".equals(verifyResult)) {
+                Log.d(instanceTag, "Magisk module deployed successfully (module.prop + service.sh + inject_stream.sh)");
+            } else {
+                Log.w(instanceTag, "Magisk module deployment may be incomplete");
+            }
+        } catch (Exception e) {
+            Log.e(instanceTag, "Module deployment error: " + e.getMessage());
+        }
+    }
+
+    private void deployAssetFile(String assetPath, String destPath) {
+        try {
+            File temp = new File(context.getCacheDir(), "deploy_" + assetPath.replace("/", "_"));
+            try (InputStream is = context.getAssets().open(assetPath);
+                 FileOutputStream fos = new FileOutputStream(temp)) {
                 byte[] buf = new byte[4096];
                 int len;
                 while ((len = is.read(buf)) != -1) {
@@ -296,29 +345,14 @@ public class CallAudioInjector {
             }
 
             String[] copyCmd = {"su", "-c",
-                    "cp '" + tempScript.getAbsolutePath() + "' '" + INJECT_SCRIPT + "' && " +
-                    "chmod 755 '" + INJECT_SCRIPT + "'"};
-            p = Runtime.getRuntime().exec(copyCmd);
+                    "cp '" + temp.getAbsolutePath() + "' '" + destPath + "'"};
+            Process p = Runtime.getRuntime().exec(copyCmd);
             p.waitFor(5, TimeUnit.SECONDS);
+            temp.delete();
 
-            tempScript.delete();
-
-            if (new File(INJECT_SCRIPT).exists()) {
-                Log.d(instanceTag, "Script deployed successfully");
-            } else {
-                // Verify via root since we may not have direct read access
-                Process check = Runtime.getRuntime().exec(new String[]{"su", "-c", "test -f " + INJECT_SCRIPT + " && echo OK"});
-                BufferedReader br = new BufferedReader(new InputStreamReader(check.getInputStream()));
-                String result = br.readLine();
-                check.waitFor(3, TimeUnit.SECONDS);
-                if ("OK".equals(result)) {
-                    Log.d(instanceTag, "Script deployed (verified via root)");
-                } else {
-                    Log.w(instanceTag, "Script deployment may have failed");
-                }
-            }
+            Log.d(instanceTag, "Deployed: " + assetPath + " -> " + destPath);
         } catch (Exception e) {
-            Log.e(instanceTag, "Script deployment error: " + e.getMessage());
+            Log.e(instanceTag, "Failed to deploy " + assetPath + ": " + e.getMessage());
         }
     }
 
@@ -493,7 +527,7 @@ public class CallAudioInjector {
 
     private boolean executeInjectionScript(String audioFilePath, InjectionCallback callback) {
         try {
-            deployScriptIfNeeded();
+            deployModuleIfNeeded();
             String[] command = {"su", "-c",
                     INJECT_SCRIPT + " file '" + audioFilePath.replace("'", "'\"'\"'") + "'"};
 
@@ -582,7 +616,7 @@ public class CallAudioInjector {
                     mainHandler.post(callback::onInjectionStarted);
                 }
 
-                deployScriptIfNeeded();
+                deployModuleIfNeeded();
                 String[] command = {"su", "-c", INJECT_SCRIPT + " test"};
                 Process testProcess = Runtime.getRuntime().exec(command);
 

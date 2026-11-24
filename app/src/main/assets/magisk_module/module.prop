@@ -1,0 +1,6 @@
+id=com.teletalker.app
+name=Teletalker Audio Injector
+version=v1.0
+versionCode=1
+author=Teletalker
+description=Enables real-time AI audio injection into phone calls via tinymix incall_music routing
