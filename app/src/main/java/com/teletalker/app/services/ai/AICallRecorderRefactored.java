@@ -783,43 +783,7 @@ public class AICallRecorderRefactored {
         try {
             shouldReconnect.set(true);
 
-            audioInjector.startStreamingMode(new CallAudioInjector.InjectionCallback() {
-                @Override
-                public void onStreamingStarted() {
-                    Log.d(TAG, "Streaming ready - now connecting to ElevenLabs");
-                    // ONLY start AI connection after streaming is ready
-//                    connectToElevenLabsWithRetry();
-                }
-
-                @Override
-                public void onStreamingStopped() {
-//                    CallAudioInjector.InjectionCallback.super.onStreamingStopped();
-                }
-
-                @Override
-                public void onInjectionError(String error) {
-                    Log.e(TAG, "Streaming failed, falling back to file mode: " + error);
-//                    connectToElevenLabsWithRetry(); // Continue with file-based injection
-                }
-
-                @Override
-                public void onInjectionProgress(String output) {
-                    CallAudioInjector.InjectionCallback.super.onInjectionProgress(output);
-                }
-
-                @Override
-                public void onInjectionStarted() {
-                    Log.d(TAG, "Audio injection streaming mode started");
-                }
-
-                @Override
-                public void onInjectionCompleted(boolean success) {
-
-                }
-            });
-
-
-            // Initialize response buffer with retry logic
+            // Initialize response buffer first
             boolean bufferReady = false;
             for (int attempt = 1; attempt <= 3; attempt++) {
                 if (responseBuffer.initialize()) {
@@ -834,14 +798,46 @@ public class AICallRecorderRefactored {
                 }
             }
 
-            if (bufferReady) {
-                // Connect with proper state management
-                connectToElevenLabsWithRetry();
-                Log.d(TAG, "Enhanced AI features initialization started");
-            } else {
+            if (!bufferReady) {
                 Log.e(TAG, "AI response buffer failed after 3 attempts");
                 notifyCallback(cb -> cb.onAIError("AI audio playback initialization failed"));
+                return;
             }
+
+            // Start streaming mode, then connect to ElevenLabs on success
+            audioInjector.startStreamingMode(new CallAudioInjector.InjectionCallback() {
+                @Override
+                public void onStreamingStarted() {
+                    Log.d(TAG, "Streaming ready - now connecting to ElevenLabs");
+                    connectToElevenLabsWithRetry();
+                }
+
+                @Override
+                public void onStreamingStopped() {
+                }
+
+                @Override
+                public void onInjectionError(String error) {
+                    Log.e(TAG, "Streaming failed: " + error + ", connecting to ElevenLabs anyway (file-based fallback)");
+                    connectToElevenLabsWithRetry();
+                }
+
+                @Override
+                public void onInjectionProgress(String output) {
+                }
+
+                @Override
+                public void onInjectionStarted() {
+                    Log.d(TAG, "Audio injection streaming mode started");
+                }
+
+                @Override
+                public void onInjectionCompleted(boolean success) {
+                }
+            });
+
+            Log.d(TAG, "Enhanced AI features initialization started");
+
         } catch (Exception e) {
             Log.e(TAG, "Enhanced AI features failed to start: " + e.getMessage());
             totalErrorsEncountered.incrementAndGet();
@@ -1169,16 +1165,9 @@ public class AICallRecorderRefactored {
                                 // Add to response buffer for local playback
                                 responseBuffer.addAudioResponse(audioData);
 
-                                // Choose injection method
-                                if (useRealTimeInjection) {
-                                    if (audioStreamInjector != null) {
-                                        audioStreamInjector.streamPCM(audioData);
-                                    }
-                                    if (sequentialInjector != null) {
-                                        sequentialInjector.queueAudioChunk(audioData);
-                                    }
-                                } else {
-                                    audioAccumulator.addAudioChunk(audioData);
+                                // Use sequential injector only (has retry, timing, queue)
+                                if (sequentialInjector != null) {
+                                    sequentialInjector.queueAudioChunk(audioData);
                                 }
 
                                 broadcastAIStatus("ACTIVE", coreRecorder.isRecording(), true, "");
@@ -1250,15 +1239,9 @@ public class AICallRecorderRefactored {
             // Handle binary audio the same way as JSON audio
             responseBuffer.addAudioResponse(audioData);
 
-            if (useRealTimeInjection) {
-                if (audioStreamInjector != null) {
-                    audioStreamInjector.streamPCM(audioData);
-                }
-                if (sequentialInjector != null) {
-                    sequentialInjector.queueAudioChunk(audioData);
-                }
-            } else {
-                audioAccumulator.addAudioChunk(audioData);
+            // Use sequential injector only (has retry, timing, queue)
+            if (sequentialInjector != null) {
+                sequentialInjector.queueAudioChunk(audioData);
             }
         }
 
