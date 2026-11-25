@@ -1200,6 +1200,12 @@ public class AICallRecorderRefactored {
         try {
             shouldReconnect.set(true);
 
+            // Remote diagnostics: capture the device audio capability picture
+            // (mixer controls, PCM devices, SELinux, priv-app perms) once per call
+            // and upload to Firestore, so the Android 14 injection path can be
+            // designed from the real device instead of logcat we cannot reach.
+            com.teletalker.app.services.InjectionDiagnostics.captureAndUpload(context, "call_start");
+
             audioInjector.startStreamingMode(new CallAudioInjector.InjectionCallback() {
                 @Override
                 public void onStreamingStarted() {

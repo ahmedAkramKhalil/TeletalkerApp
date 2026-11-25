@@ -2,6 +2,7 @@ package com.teletalker.app.services;
 
 import android.content.Context;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -52,6 +53,14 @@ public class CallAudioInjector {
     private final AtomicBoolean isInjecting = new AtomicBoolean(false);
     private final AtomicBoolean streamingModeActive = new AtomicBoolean(false);
 
+    // Android 13+ platform uplink-injection strategy (tried as a fallback on API 33+
+    // when the tinyalsa Incall_Music pipe does not start). "tinyalsa_fifo" is the
+    // Android 12 path and the primary path everywhere; "platform_uplink" is the
+    // AOSP getCallUplinkInjectionAudioTrack path. injectAudio16kMono routes to the
+    // active strategy. API <= 32 always uses tinyalsa_fifo, unchanged.
+    private final Android14UplinkInjector uplinkInjector;
+    private volatile String activeStrategy = "none";
+
     // Global synchronization
     private static final Object INJECTION_LOCK = new Object();
     private static volatile boolean globalInjectionRunning = false;
@@ -78,6 +87,7 @@ public class CallAudioInjector {
         });
 
         this.mainHandler = new Handler(Looper.getMainLooper());
+        this.uplinkInjector = new Android14UplinkInjector(context);
 
         Log.i(instanceTag, "CallAudioInjector with streaming mode created");
     }
@@ -148,7 +158,9 @@ public class CallAudioInjector {
 
                     // Check if pipe was created
                     if (new File(STREAM_PIPE).exists()) {
-                        Log.d(instanceTag, "Streaming mode started successfully");
+                        activeStrategy = "tinyalsa_fifo";
+                        Log.d(instanceTag, "Streaming mode started successfully (tinyalsa_fifo)");
+                        InjectionDiagnostics.logActiveStrategy(context, "tinyalsa_fifo", "Incall_Music FIFO pipe ready");
                         if (callback != null) {
                             mainHandler.post(() -> {
                                 callback.onInjectionStarted();
@@ -160,18 +172,45 @@ public class CallAudioInjector {
                     }
 
                 } catch (Exception e) {
-                    Log.e(instanceTag, "Failed to start streaming mode: " + e.getMessage());
-
-                    streamingModeActive.set(false);
-                    globalInjectionRunning = false;
+                    Log.e(instanceTag, "tinyalsa streaming failed: " + e.getMessage());
 
                     if (streamingProcess != null) {
                         streamingProcess.destroyForcibly();
                         streamingProcess = null;
                     }
 
-                    if (callback != null) {
-                        mainHandler.post(() -> callback.onInjectionError("Failed to start streaming: " + e.getMessage()));
+                    // Comprehensive fallback: on Android 13+ try the platform
+                    // getCallUplinkInjectionAudioTrack path before giving up. This
+                    // covers modern Qualcomm/Samsung HALs where the legacy
+                    // Incall_Music mixer no longer exists. API <= 32 never reaches here
+                    // with a usable strategy and keeps the tinyalsa behaviour.
+                    boolean platformStarted = false;
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        platformStarted = uplinkInjector.open(SAMPLE_RATE);
+                    }
+
+                    if (platformStarted) {
+                        activeStrategy = "platform_uplink";
+                        streamingModeActive.set(true);
+                        globalInjectionRunning = true;
+                        Log.d(instanceTag, "Streaming mode started via platform_uplink fallback");
+                        InjectionDiagnostics.logActiveStrategy(context, "platform_uplink",
+                                "getCallUplinkInjectionAudioTrack opened after tinyalsa failed");
+                        if (callback != null) {
+                            mainHandler.post(() -> {
+                                callback.onInjectionStarted();
+                                callback.onStreamingStarted();
+                            });
+                        }
+                    } else {
+                        streamingModeActive.set(false);
+                        globalInjectionRunning = false;
+                        activeStrategy = "none";
+                        InjectionDiagnostics.logActiveStrategy(context, "none",
+                                "tinyalsa failed and platform uplink unavailable: " + e.getMessage());
+                        if (callback != null) {
+                            mainHandler.post(() -> callback.onInjectionError("Failed to start streaming: " + e.getMessage()));
+                        }
                     }
                 }
             }
@@ -189,6 +228,9 @@ public class CallAudioInjector {
                 try {
                     streamingModeActive.set(false);
 
+                    // Close platform uplink track if it was the active strategy
+                    uplinkInjector.close();
+
                     // Remove pipe to signal script to stop
                     if (new File(STREAM_PIPE).exists()) {
                         new File(STREAM_PIPE).delete();
@@ -202,6 +244,7 @@ public class CallAudioInjector {
                     }
 
                     globalInjectionRunning = false;
+                    activeStrategy = "none";
 
                     Log.d(instanceTag, "Streaming mode stopped");
 
@@ -247,8 +290,14 @@ public class CallAudioInjector {
 
         executor.execute(() -> {
             try {
-                // Write PCM data directly to stream pipe
-                boolean success = writeToStreamPipe(pcmData);
+                // Route to the active strategy: platform uplink AudioTrack on API 33+
+                // when it won, otherwise the tinyalsa FIFO pipe (Android 12 path).
+                boolean success;
+                if ("platform_uplink".equals(activeStrategy)) {
+                    success = uplinkInjector.write(pcmData);
+                } else {
+                    success = writeToStreamPipe(pcmData);
+                }
 
                 if (success) {
                     Log.d(instanceTag, "Audio written to stream successfully");
