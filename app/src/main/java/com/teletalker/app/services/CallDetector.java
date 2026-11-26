@@ -27,6 +27,7 @@ import android.provider.ContactsContract;
 import android.telecom.Call;
 import android.telecom.InCallService;
 import android.telecom.TelecomManager;
+import android.telecom.VideoProfile;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 import android.widget.Toast;
@@ -756,18 +757,54 @@ public class CallDetector extends InCallService {
     private void handleAutoAnswer(Call call) {
         if (!aiPreferences.isAutoAnswerEnabled())
             return;
-        Log.d(TAG, "📞 AUTO ANSWER: Using call answer script");
+        Log.d(TAG, "📞 AUTO ANSWER: scheduling answer in " + autoAnswerDelay + "s");
 
         handler.postDelayed(() -> {
-            if (call != null && call.getState() == Call.STATE_RINGING) {
-                boolean success = executeAnswerScript();
-                if (success) {
-                    Log.d(TAG, "✅ AUTO ANSWER: Script executed successfully");
-                } else {
-                    Log.e(TAG, "❌ AUTO ANSWER: Script execution failed");
-                }
+            if (call == null || call.getState() != Call.STATE_RINGING) {
+                return;
             }
+
+            // PRIMARY (Android 14 / One UI 6 and all modern devices): answer
+            // in-code through the InCallService Call API. This is the official,
+            // OEM-agnostic path. Required on Android 14, where Samsung ignores
+            // the old keyevent-injection script on the incoming-call screen.
+            boolean answeredInCode = answerCallInCode(call);
+
+            // FALLBACK (keeps the proven Android 12 path): if the call is still
+            // ringing shortly after, simulate the answer via the shell script
+            // (KEYCODE_HEADSETHOOK + swipe) as before.
+            handler.postDelayed(() -> {
+                if (call.getState() == Call.STATE_RINGING) {
+                    Log.w(TAG, "⚠️ AUTO ANSWER: still ringing after in-code answer="
+                            + answeredInCode + "; falling back to script");
+                    boolean success = executeAnswerScript();
+                    Log.d(TAG, success ? "✅ AUTO ANSWER: script executed"
+                            : "❌ AUTO ANSWER: script failed");
+                } else {
+                    Log.d(TAG, "✅ AUTO ANSWER: answered in-code");
+                }
+            }, 1200);
         }, autoAnswerDelay * 1000);
+    }
+
+    /**
+     * Answer the ringing call directly via the InCallService Call API.
+     * Works on Android 6+ and is the reliable path on Android 14 / One UI 6,
+     * where simulated key events no longer dismiss the incoming-call UI.
+     */
+    private boolean answerCallInCode(Call call) {
+        try {
+            if (!hasAutoAnswerPermission()) {
+                Log.w(TAG, "AUTO ANSWER: ANSWER_PHONE_CALLS not granted; skipping in-code answer");
+                return false;
+            }
+            call.answer(VideoProfile.STATE_AUDIO_ONLY);
+            Log.d(TAG, "📞 AUTO ANSWER: call.answer(AUDIO_ONLY) invoked");
+            return true;
+        } catch (Throwable t) {
+            Log.e(TAG, "AUTO ANSWER: in-code answer failed: " + t.getMessage());
+            return false;
+        }
     }
 
     private boolean executeAnswerScript() {

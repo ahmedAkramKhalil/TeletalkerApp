@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * CallAudioInjector with Streaming Mode Support
@@ -52,6 +53,24 @@ public class CallAudioInjector {
     private final Handler mainHandler;
     private final AtomicBoolean isInjecting = new AtomicBoolean(false);
     private final AtomicBoolean streamingModeActive = new AtomicBoolean(false);
+
+    // Remote injection telemetry (read by InjectionDiagnostics, uploaded to
+    // Firestore). Counts real PCM pushed into the uplink FIFO during a call, so
+    // we can tell from here whether the app actually fed the pipe even though the
+    // device is remote and unreachable by logcat. Reset each call.
+    public static final AtomicLong pipeBytesWritten = new AtomicLong(0);
+    public static final AtomicLong pipeWriteCount = new AtomicLong(0);
+    public static final AtomicLong pipeWriteFailures = new AtomicLong(0);
+    public static final AtomicLong testToneBytesPlayed = new AtomicLong(0);
+
+    // Automatic isolation test: on every call, once the uplink FIFO reader is
+    // ready, inject a short 1 kHz tone BEFORE the AI connects. If the far end
+    // hears the beep, the injection path + Incall_Music mixer route reach the
+    // uplink and any later silence is an upstream timing/AI issue; if not, the
+    // mixer route itself does not reach the Tx path on this device.
+    private static final boolean TEST_TONE_ON_START = true;
+    private static final int TEST_TONE_HZ = 1000;
+    private static final int TEST_TONE_MS = 2000;
 
     // Android 13+ platform uplink-injection strategy (tried as a fallback on API 33+
     // when the tinyalsa Incall_Music pipe does not start). "tinyalsa_fifo" is the
@@ -118,6 +137,12 @@ public class CallAudioInjector {
                     streamingModeActive.set(true);
                     globalInjectionRunning = true;
 
+                    // Fresh telemetry for this call
+                    pipeBytesWritten.set(0);
+                    pipeWriteCount.set(0);
+                    pipeWriteFailures.set(0);
+                    testToneBytesPlayed.set(0);
+
                     // Monitor streaming process
                     Thread streamMonitor = new Thread(() -> {
                         try (BufferedReader reader = new BufferedReader(new InputStreamReader(streamingProcess.getInputStream()));
@@ -166,6 +191,13 @@ public class CallAudioInjector {
                                 callback.onInjectionStarted();
                                 callback.onStreamingStarted();
                             });
+                        }
+
+                        // Isolation test: beep the far end now, before the AI
+                        // connects. The reader is blocked waiting on the FIFO, so
+                        // this plays straight into the uplink.
+                        if (TEST_TONE_ON_START) {
+                            injectStartupTestTone();
                         }
                     } else {
                         throw new IOException("Stream pipe was not created");
@@ -247,6 +279,13 @@ public class CallAudioInjector {
                     activeStrategy = "none";
 
                     Log.d(instanceTag, "Streaming mode stopped");
+
+                    // Upload per-call injection telemetry so we can see remotely
+                    // whether the app fed the uplink FIFO (AI bytes) and whether
+                    // the startup test tone was pushed.
+                    InjectionDiagnostics.logInjectionStats(context,
+                            pipeBytesWritten.get(), pipeWriteCount.get(),
+                            pipeWriteFailures.get(), testToneBytesPlayed.get());
 
                     if (callback != null) {
                         mainHandler.post(() -> {
@@ -337,10 +376,13 @@ public class CallAudioInjector {
                 pipeOutput.write(pcmData);
                 pipeOutput.flush();
 
+                pipeBytesWritten.addAndGet(pcmData.length);
+                pipeWriteCount.incrementAndGet();
                 Log.v(instanceTag, "Wrote " + pcmData.length + " bytes to stream pipe");
                 return true;
 
             } catch (IOException e) {
+                pipeWriteFailures.incrementAndGet();
                 Log.e(instanceTag, "Error writing to pipe: " + e.getMessage());
                 return false;
             }
@@ -566,6 +608,33 @@ public class CallAudioInjector {
         } else {
             injectAudio16kMonoFile(toneData, callback);
         }
+    }
+
+    /**
+     * Fire a short tone straight into the uplink FIFO as soon as the reader is
+     * ready, before the AI connects. Counted separately (testToneBytesPlayed) so
+     * the far-end-beep test is independent of the AI audio byte counts.
+     */
+    private void injectStartupTestTone() {
+        executor.execute(() -> {
+            try {
+                File pipeFile = new File(STREAM_PIPE);
+                if (!pipeFile.exists()) {
+                    Log.w(instanceTag, "Startup test tone skipped: pipe missing");
+                    return;
+                }
+                byte[] tone = generateTestTone(TEST_TONE_HZ, TEST_TONE_MS);
+                Log.i(instanceTag, "Injecting startup test tone: " + tone.length
+                        + " bytes @ " + TEST_TONE_HZ + "Hz");
+                try (FileOutputStream out = new FileOutputStream(pipeFile)) {
+                    out.write(tone);
+                    out.flush();
+                    testToneBytesPlayed.addAndGet(tone.length);
+                }
+            } catch (Exception e) {
+                Log.e(instanceTag, "Startup test tone failed: " + e.getMessage());
+            }
+        });
     }
 
     private byte[] generateTestTone(double frequency, long durationMs) {

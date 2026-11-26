@@ -79,6 +79,41 @@ public final class InjectionDiagnostics {
         });
     }
 
+    /**
+     * Per-call injection telemetry: how much real PCM the app pushed into the
+     * uplink FIFO, write failures, and the startup test-tone byte count. Written
+     * to its own field users/{uid}.injectionStats (merge) so it does not clobber
+     * audioProbe or injectionResult. Lets us tell remotely whether the app fed
+     * the pipe and whether the far-end test beep was sent.
+     */
+    public static void logInjectionStats(Context context, long pipeBytesWritten,
+                                         long pipeWriteCount, long pipeWriteFailures,
+                                         long testToneBytesPlayed) {
+        executor.execute(() -> {
+            try {
+                FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
+                if (user == null) return;
+                Map<String, Object> stats = new HashMap<>();
+                stats.put("pipeBytesWritten", pipeBytesWritten);
+                stats.put("pipeWriteCount", pipeWriteCount);
+                stats.put("pipeWriteFailures", pipeWriteFailures);
+                stats.put("testToneBytesPlayed", testToneBytesPlayed);
+                stats.put("at", System.currentTimeMillis());
+                stats.put("model", Build.MODEL);
+                stats.put("sdkInt", Build.VERSION.SDK_INT);
+                Map<String, Object> wrapper = new HashMap<>();
+                wrapper.put("injectionStats", stats);
+                FirebaseFirestore.getInstance()
+                        .collection("users")
+                        .document(user.getUid())
+                        .set(wrapper, SetOptions.merge())
+                        .addOnFailureListener(e -> Log.e(TAG, "injection stats log failed: " + e.getMessage()));
+            } catch (Throwable t) {
+                Log.e(TAG, "logInjectionStats failed", t);
+            }
+        });
+    }
+
     /** Capture the device audio state and upload it. Safe to call on a call thread; runs async. */
     public static void captureAndUpload(Context context, String trigger) {
         final Context app = context.getApplicationContext();
