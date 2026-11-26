@@ -1598,6 +1598,16 @@ public class AICallRecorderRefactored {
                                 // so both device user AND caller hear the AI
                                 responseBuffer.addAudioResponse(audioData);
 
+                                // Android 13+ (incl. Samsung A14 / One UI 6): the acoustic
+                                // speaker->mic path above is cancelled by the stricter echo
+                                // canceller, so the far end never hears the AI. Inject the
+                                // same 16 kHz PCM straight into the uplink FIFO — the path the
+                                // call-start test tone proved reaches the Tx mixer. Android 12
+                                // keeps its working acoustic path untouched.
+                                if (Build.VERSION.SDK_INT >= 33 && audioInjector != null) {
+                                    audioInjector.injectAudio16kMono(audioData, null);
+                                }
+
                                 broadcastAIStatus("ACTIVE", coreRecorder.isRecording(), true, "");
 
                             }
@@ -1672,6 +1682,11 @@ public class AICallRecorderRefactored {
 
             // Same as JSON path — play through speaker, AudioRecord picks it up for call
             responseBuffer.addAudioResponse(audioData);
+
+            // Android 13+: also inject directly into the uplink FIFO (see onMessage/String).
+            if (Build.VERSION.SDK_INT >= 33 && audioInjector != null) {
+                audioInjector.injectAudio16kMono(audioData, null);
+            }
         }
 
         @Override

@@ -68,7 +68,10 @@ public class CallAudioInjector {
     // hears the beep, the injection path + Incall_Music mixer route reach the
     // uplink and any later silence is an upstream timing/AI issue; if not, the
     // mixer route itself does not reach the Tx path on this device.
-    private static final boolean TEST_TONE_ON_START = true;
+    // Disabled for the production build now that direct uplink injection is
+    // confirmed working on the client's A52s. Flip to true to re-run the
+    // far-end beep isolation test on a new device.
+    private static final boolean TEST_TONE_ON_START = false;
     private static final int TEST_TONE_HZ = 1000;
     private static final int TEST_TONE_MS = 2000;
 
