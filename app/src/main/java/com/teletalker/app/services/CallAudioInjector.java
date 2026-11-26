@@ -83,6 +83,14 @@ public class CallAudioInjector {
     private final Android14UplinkInjector uplinkInjector;
     private volatile String activeStrategy = "none";
 
+    // Persistent writer to the uplink FIFO. Opened once on the first audio chunk
+    // of a call and kept open, so tinyplay reads one continuous stream and
+    // configures ALSA only once — gapless playback instead of a per-chunk
+    // open/close that made tinyplay restart (the cause of choppiness/delay).
+    // Closed in stopStreamingMode; dropped on write error so the next chunk
+    // re-opens and re-syncs with the reader.
+    private volatile FileOutputStream pipeStream = null;
+
     // Global synchronization
     private static final Object INJECTION_LOCK = new Object();
     private static volatile boolean globalInjectionRunning = false;
@@ -145,6 +153,9 @@ public class CallAudioInjector {
                     pipeWriteCount.set(0);
                     pipeWriteFailures.set(0);
                     testToneBytesPlayed.set(0);
+
+                    // Ensure no stale FIFO writer from a previous call
+                    closePipeStream();
 
                     // Monitor streaming process
                     Thread streamMonitor = new Thread(() -> {
@@ -263,6 +274,9 @@ public class CallAudioInjector {
                 try {
                     streamingModeActive.set(false);
 
+                    // Close the persistent FIFO writer so tinyplay sees EOF
+                    closePipeStream();
+
                     // Close platform uplink track if it was the active strategy
                     uplinkInjector.close();
 
@@ -374,10 +388,20 @@ public class CallAudioInjector {
                 return false;
             }
 
-            // Write raw PCM data directly to pipe
-            try (FileOutputStream pipeOutput = new FileOutputStream(pipeFile)) {
-                pipeOutput.write(pcmData);
-                pipeOutput.flush();
+            // Open the FIFO once and keep it open for the whole call, so tinyplay
+            // reads a single continuous stream (gapless). The open() blocks until
+            // the reader (inject_stream.sh/tinyplay) is attached, which it is by
+            // the time audio flows.
+            FileOutputStream out = pipeStream;
+            if (out == null) {
+                out = new FileOutputStream(pipeFile);
+                pipeStream = out;
+                Log.d(instanceTag, "Opened persistent uplink FIFO stream");
+            }
+
+            try {
+                out.write(pcmData);
+                out.flush();
 
                 pipeBytesWritten.addAndGet(pcmData.length);
                 pipeWriteCount.incrementAndGet();
@@ -385,14 +409,28 @@ public class CallAudioInjector {
                 return true;
 
             } catch (IOException e) {
+                // Reader went away (broken pipe) — drop the stream so the next
+                // chunk re-opens and re-syncs with the reader loop.
                 pipeWriteFailures.incrementAndGet();
                 Log.e(instanceTag, "Error writing to pipe: " + e.getMessage());
+                try { out.close(); } catch (IOException ignored) {}
+                pipeStream = null;
                 return false;
             }
 
         } catch (Exception e) {
+            pipeStream = null;
             Log.e(instanceTag, "Error accessing stream pipe: " + e.getMessage());
             return false;
+        }
+    }
+
+    /** Close the persistent uplink FIFO writer, if open. */
+    private void closePipeStream() {
+        FileOutputStream out = pipeStream;
+        pipeStream = null;
+        if (out != null) {
+            try { out.close(); } catch (IOException ignored) {}
         }
     }
 
